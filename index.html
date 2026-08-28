@@ -336,7 +336,14 @@ function toast(msg){
   clearTimeout(window.__toastTimer);
   window.__toastTimer = setTimeout(()=>t.classList.remove('show'), 2200);
 }
-function staffName(id){ const s = state.staff.find(x=>x.id===id); return s ? s.name : (id||''); }
+function staffName(id){
+  const s = state.staff.find(x=>x.id===id);
+  if(s) return s.name;
+  if(!id) return '';
+  // 找不到對應同仁時,不要直接把原始亂碼ID印出來(容易被誤認為是編碼壞掉),
+  // 改成顯示清楚的警告文字,提醒要去「排班管理」處理資料修復。
+  return '⚠(資料待修復)';
+}
 // ============ 資料修復工具:掃描本月資料裡找不到對應同仁的「孤兒ID」 ============
 function scanOrphanedIds(){
   const validIds = new Set(state.staff.map(s=>s.id));
@@ -468,7 +475,47 @@ async function safeSet(key, value, shared, retries){
   }
   return false;
 }
-async function loadStaff(){ const v = await safeGet('staff-list', true); state.staff = v ? JSON.parse(v) : []; }
+// ============ 關鍵資料專用讀取函式:能分辨「雲端確定沒有這筆資料」與「網路問題暫時讀不到」============
+// 一般的 safeGet 遇到任何錯誤(包含網路逾時)都會直接回傳 null,呼叫端沒辦法分辨
+// 「這份資料真的是空的」還是「這次剛好連線失敗讀不到」,這正是過去反覆出現亂碼問題的根本原因:
+// 同仁名單若剛好在網路不穩時被讀成空的,系統會誤判成「從沒建立過名單」而自動產生一批全新的隨機ID,
+// 導致所有月份的舊資料(分組、輪值、請假紀錄)全部對不到人,畫面上就會顯示一堆亂碼。
+// safeGetCritical 只用在「同仁名單」與「名單建立標記」這兩份最關鍵的資料:
+// - 如果雲端明確回應「這個 key 不存在」,代表真的沒有資料,回傳 null 是安全的
+// - 如果是其他錯誤(網路逾時、連線失敗等),重試多次後仍失敗,則直接拋出例外,
+//   讓呼叫端(init)知道「這次無法確認」,進而選擇停止載入、提示使用者檢查網路,
+//   而不是誤判成空資料去自動重建,才能徹底避免亂碼問題反覆發生。
+async function safeGetCritical(key, shared, retries){
+  if(!window.storage || typeof window.storage.get !== 'function'){
+    showStorageUnavailableWarning();
+    throw new Error('STORAGE_UNAVAILABLE');
+  }
+  retries = retries===undefined ? 5 : retries;
+  let lastErr = null;
+  for(let attempt=0; attempt<=retries; attempt++){
+    try{
+      const r = await window.storage.get(key, shared);
+      return r ? r.value : null;
+    }catch(e){
+      const msg = e && e.message ? e.message : String(e);
+      if(msg.indexOf('Key not found') !== -1){
+        // 雲端明確表示這個 key 不存在,這是「確定沒有資料」,不是網路問題,可以放心視為空的
+        return null;
+      }
+      lastErr = e;
+      if(attempt<retries){ await new Promise(res=>setTimeout(res, 400*(attempt+1))); continue; }
+    }
+  }
+  console.error('safeGetCritical 多次重試後仍無法確認資料狀態', key, lastErr);
+  throw lastErr || new Error('UNKNOWN_READ_FAILURE');
+}
+async function loadStaff(){
+  // 這是最關鍵的一份資料 —— 其他所有月份資料都是靠同仁的 ID 對應回這份名單。
+  // 使用 safeGetCritical,確保只有在「雲端確定沒有這份名單」時才會視為空,
+  // 網路問題造成的讀取失敗會直接往外拋出例外,交給 init() 處理,不會被誤判。
+  const v = await safeGetCritical('staff-list', true, 5);
+  state.staff = v ? JSON.parse(v) : [];
+}
 async function saveStaff(){ return await safeSet('staff-list', JSON.stringify(state.staff), true); }
 async function loadAdminPin(){ const v = await safeGet('admin-pin', true); state.adminPin = v || DEFAULT_PIN; }
 async function loadMinStaff(){ const v = await safeGet('min-staff', true); state.minStaff = v ? Number(v) : DEFAULT_MIN_STAFF; }
@@ -497,7 +544,7 @@ function mergeShapeDefaults(defaultObj, savedObj){
   return result;
 }
 async function loadMonth(ym){
-  const v = await safeGet('month:'+ym, true);
+  const v = await safeGet('month:'+ym, true, 2);
   state.lastMonthLoadWasEmpty = false;
   if(v){
     const parsed = JSON.parse(v);
@@ -1794,13 +1841,36 @@ function bindTemp(){
 
 /* ============ 初始化 ============ */
 window.addEventListener('afterprint', ()=> document.body.classList.remove('print-compact'));
+function renderCriticalLoadError(title, detail){
+  document.getElementById('app').innerHTML = `<div style="padding:40px 20px;text-align:center;color:#95332E;">
+    <div style="font-size:32px;margin-bottom:12px;">⚠️</div>
+    <div style="font-weight:700;font-size:16px;margin-bottom:10px;">${title}</div>
+    <div style="font-size:13px;color:#6E7871;line-height:1.7;">${detail}</div>
+    <button class="btn small" style="margin-top:16px;" onclick="location.reload()">🔄 重新整理頁面</button>
+  </div>`;
+}
 async function init(){
   if(!window.storage || typeof window.storage.get !== 'function'){
     showStorageUnavailableWarning();
   }
-  await loadStaff();
+  // 讀取同仁名單:如果多次重試後仍無法「確定」名單是否存在(例如網路連線問題),
+  // 就直接停止載入並提示使用者,絕對不會自動去重新產生一批新名單造成亂碼。
+  try{
+    await loadStaff();
+  }catch(e){
+    renderCriticalLoadError('無法確認同仁名單狀態,已中止載入',
+      '系統多次嘗試讀取同仁名單都失敗,為了避免把「連線失敗」誤判成「名單是空的」而自動建立一批新名單(這正是過去造成亂碼的根本原因),系統選擇直接停止載入,不做任何修改。<br><br>請檢查網路連線是否正常,再按下方按鈕重新整理。若持續發生,建議改用 Safari 或 Chrome 直接開啟這個網址,避免使用 LINE / Instagram 等 App 內建瀏覽器打開。');
+    return;
+  }
   if(state.staff.length===0){
-    const seededBefore = await safeGet('staff-seeded-marker', true);
+    let seededBefore;
+    try{
+      seededBefore = await safeGetCritical('staff-seeded-marker', true, 5);
+    }catch(e){
+      renderCriticalLoadError('無法確認名單建立狀態,已中止載入',
+        '同仁名單目前讀到的結果是空的,但系統也無法確認「這是否為第一次使用、還是網路問題造成誤讀」,為了安全起見不會自動建立新名單。<br><br>請檢查網路連線後,再按下方按鈕重新整理頁面。');
+      return;
+    }
     if(seededBefore){
       alert('⚠️ 讀取同仁名單失敗,已中止載入\n\n系統偵測到之前已經建立過同仁名單,但這次讀取結果是空的,很可能是網路暫時不穩定。\n\n為了避免自動重建造成資料錯亂(舊排班資料會對不到新名單),系統不會自動重新產生名單。\n\n請檢查網路連線後,重新整理頁面再試一次。');
       return;
