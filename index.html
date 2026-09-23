@@ -216,7 +216,15 @@ const WD = ['日','一','二','三','四','五','六'];
 const DEFAULT_PIN = '1234';
 const DEFAULT_MIN_STAFF = 7;
 
-const SEED_STAFF_NAMES = ['秀華','莉納','明珠','昇諭','怡秀','巧羽','學書','勝順','佳琪','芳儀','靜梅','佩君','宜瑩','宥綸','淑梅','麗兒','佳亨'];
+const SEED_STAFF_NAMES = ['秀華','莉納','明珠','昇諭','怡秀','巧羽','學書','勝順','佳琪','芳儀','靜梅','佩君','宜瑩','宥綸','淑梅','麗兒','佳亨','欣汶'];
+
+// 2026年10月起:欣汶加入 A 班;中午教室不再需要支援
+const NEW_STAFF_XINWEN = '欣汶';
+const XINWEN_START_YM = '2026-10';
+const LUNCH_SUPPORT_END_DATE = '2026-10-01'; // 這天(含)以後不再排中午支援
+function lunchSupportActiveOn(date){ return date < LUNCH_SUPPORT_END_DATE; }
+function lunchSupportActiveInMonth(ym){ return (ym+'-01') < LUNCH_SUPPORT_END_DATE; }
+function rowsForMonth(rows, ym){ return rows.filter(r=> r.freq!=='lunch' || lunchSupportActiveInMonth(ym)); }
 
 // 固定分組(整月固定,班別為每月輪調一次)
 const DEFAULT_GROUP_NAMES = {
@@ -571,6 +579,16 @@ async function loadMonth(ym){
     // 這樣即使這次讀取剛好因為暫時性錯誤而失敗(誤判為空月份),也不會覆蓋掉實際已存在的資料;
     // 只有在使用者實際進行編輯動作時,才會真正寫入儲存。
   }
+  // 2026年10月起欣汶加入 A 班(只自動加一次;之後若管理員手動移除,不會再被加回去)
+  if(!state.month.xinwenAddedToA) ensureXinwenInA(ym);
+}
+function ensureXinwenInA(ym){
+  if(ym < XINWEN_START_YM) return;
+  const xw = state.staff.find(s=>s.name===NEW_STAFF_XINWEN);
+  if(!xw) return;
+  const g = state.month.groups;
+  if(!g.shiftA.includes(xw.id) && !g.shiftB.includes(xw.id)) g.shiftA.push(xw.id);
+  state.month.xinwenAddedToA = true;
 }
 async function saveMonth(){ knownNonEmptyMonths.add(state.ym); return await safeSet('month:'+state.ym, JSON.stringify(state.month), true); }
 async function loadTempLeaves(ym){ const v = await safeGet('templeaves:'+ym, true); state.tempLeaves = v ? JSON.parse(v) : []; }
@@ -756,6 +774,7 @@ function invalidateDaySchedule(){ _dayScheduleCache = null; }
 
 function rotKey(rowKey, date){ return 'rot|'+rowKey+'|'+date; }
 function effectiveRotation(row, date){
+  if(row.freq==='lunch' && !lunchSupportActiveOn(date)) return null;
   const k = rotKey(row.key, date);
   if(state.month.assign[k]) return state.month.assign[k];
   if(row.freq==='day') return (getDaySchedule()[row.key]||{})[date] || '';
@@ -861,6 +880,7 @@ function checkFloorLeaveLimit(staffId, date){
   return problems;
 }
 function checkLunchPoolImpact(staffId, date){
+  if(!lunchSupportActiveOn(date)) return [];
   const inLunchA = (state.month.rosters.lunchA||[]).includes(staffId);
   const inLunchB = (state.month.rosters.lunchB||[]).includes(staffId);
   if(!inLunchA && !inLunchB) return [];
@@ -1064,8 +1084,8 @@ function renderOverview(){
     </div>`;
   }
 
-  html += `<div class="card"><h2>A 班 每日輪值(自動計算)</h2><div class="desc">此表由系統依名單順序自動產生,如需調整請至「排班管理」。</div>${rotationTableHTML(dates,false,ROTATION_ROWS.filter(r=>r.team==='A'))}</div>`;
-  html += `<div class="card"><h2>B 班 每日輪值(自動計算)</h2><div class="desc">此表由系統依名單順序自動產生,如需調整請至「排班管理」。</div>${rotationTableHTML(dates,false,ROTATION_ROWS.filter(r=>r.team==='B'))}</div>`;
+  html += `<div class="card"><h2>A 班 每日輪值(自動計算)</h2><div class="desc">此表由系統依名單順序自動產生,如需調整請至「排班管理」。</div>${rotationTableHTML(dates,false,rowsForMonth(ROTATION_ROWS.filter(r=>r.team==='A'), state.ym))}</div>`;
+  html += `<div class="card"><h2>B 班 每日輪值(自動計算)</h2><div class="desc">此表由系統依名單順序自動產生,如需調整請至「排班管理」。</div>${rotationTableHTML(dates,false,rowsForMonth(ROTATION_ROWS.filter(r=>r.team==='B'), state.ym))}</div>`;
   html += `<div class="card"><h2>共同輪值</h2>${rotationTableHTML(dates,false,ROTATION_ROWS.filter(r=>!r.team))}</div>`;
 
   const openRows = state.month.sharedRows.filter(r=>OPEN_SHARED_ROWS.includes(r));
@@ -1308,19 +1328,19 @@ function renderAdmin(){
       ${chipRosterHTML('dutyB','值週(B班)順序')}
       ${chipRosterHTML('escortA','跟車(A班)順序 — 同時用於9305與5012兩條路線')}
       ${chipRosterHTML('escortB','跟車(B班)順序 — 同時用於9305與5012兩條路線')}
-      ${chipRosterHTML('lunchA','中午支援人力池(A班,輪1F/2F/3F)')}
-      ${chipRosterHTML('lunchB','中午支援人力池(B班,輪1F/2F/3F)')}
+      ${lunchSupportActiveInMonth(state.ym) ? chipRosterHTML('lunchA','中午支援人力池(A班,輪1F/2F/3F)') : ''}
+      ${lunchSupportActiveInMonth(state.ym) ? chipRosterHTML('lunchB','中午支援人力池(B班,輪1F/2F/3F)') : ''}
       ${chipRosterHTML('cooking','煮飯順序(每週輪調)')}
     </div>
   </div>`;
 
   html += `<div class="card"><h2>A 班 每日輪值表(可個別調整)</h2>
     <div class="desc">系統已依上方順序名單自動排好;若當天需要臨時調整(如剛好輪到的人請假),可直接在下拉選單改選,或到「臨時請假」分頁處理。</div>
-    ${rotationTableHTML(dates, true, ROTATION_ROWS.filter(r=>r.team==='A'))}
+    ${rotationTableHTML(dates, true, rowsForMonth(ROTATION_ROWS.filter(r=>r.team==='A'), state.ym))}
   </div>`;
   html += `<div class="card"><h2>B 班 每日輪值表(可個別調整)</h2>
     <div class="desc">系統已依上方順序名單自動排好;若當天需要臨時調整(如剛好輪到的人請假),可直接在下拉選單改選,或到「臨時請假」分頁處理。</div>
-    ${rotationTableHTML(dates, true, ROTATION_ROWS.filter(r=>r.team==='B'))}
+    ${rotationTableHTML(dates, true, rowsForMonth(ROTATION_ROWS.filter(r=>r.team==='B'), state.ym))}
   </div>`;
   html += `<div class="card"><h2>共同輪值表(可個別調整)</h2>
     ${rotationTableHTML(dates, true, ROTATION_ROWS.filter(r=>!r.team))}
@@ -1546,6 +1566,7 @@ function bindAdmin(){
     state.month.groups = JSON.parse(JSON.stringify(prev.groups || emptyGroups()));
     state.month.rosters = JSON.parse(JSON.stringify(prev.rosters || emptyRosters()));
     state.month.sharedRows = (prev.sharedRows || DEFAULT_SHARED_ROWS).slice();
+    ensureXinwenInA(state.ym);
     await saveMonth();
     toast('已複製上個月的固定分組與輪值名單');
     render();
@@ -1878,6 +1899,14 @@ async function init(){
     state.staff = SEED_STAFF_NAMES.map(name=>({id:uid(), name}));
     await saveStaff();
     await safeSet('staff-seeded-marker', '1', true);
+  }
+  // 一次性:把欣汶加進同仁名單(若名單裡還沒有她)
+  if(!state.staff.some(s=>s.name===NEW_STAFF_XINWEN)){
+    const done = await safeGet('migration-add-xinwen', true);
+    if(!done){
+      state.staff.push({id:uid(), name:NEW_STAFF_XINWEN});
+      if(await saveStaff()) await safeSet('migration-add-xinwen', '1', true);
+    }
   }
   // 這幾項彼此不互相依賴,平行讀取以縮短載入時間(原本是一項一項依序等待)
   await Promise.all([
