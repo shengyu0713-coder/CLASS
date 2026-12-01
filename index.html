@@ -226,6 +226,13 @@ function lunchSupportActiveOn(date){ return date < LUNCH_SUPPORT_END_DATE; }
 function lunchSupportActiveInMonth(ym){ return (ym+'-01') < LUNCH_SUPPORT_END_DATE; }
 function rowsForMonth(rows, ym){ return rows.filter(r=> r.freq!=='lunch' || lunchSupportActiveInMonth(ym)); }
 
+// 2026/12/3 起的新輪值規則(12/2 含以前維持原本排法,已排定的班表不變動):
+// 1. 只請半天(上午或下午)仍可排輪值,全天請假才跳過
+// 2. 當天有調班紀錄的同仁,不排值週與跟車
+const NEW_RULES_START_DATE = '2026-12-03';
+// 2026年12月:欣汶加入 A 班值週順序(同樣從 NEW_RULES_START_DATE 起算)
+const XINWEN_DUTY_YM = '2026-12';
+
 // 固定分組(整月固定,班別為每月輪調一次)
 const DEFAULT_GROUP_NAMES = {
   shiftA: ['秀華','莉納','明珠','昇諭','怡秀','巧羽','學書','勝順'],
@@ -581,6 +588,7 @@ async function loadMonth(ym){
   }
   // 2026年10月起欣汶加入 A 班(只自動加一次;之後若管理員手動移除,不會再被加回去)
   if(!state.month.xinwenAddedToA) ensureXinwenInA(ym);
+  if(!state.month.xinwenAddedToDuty) ensureXinwenInDuty(ym);
 }
 function ensureXinwenInA(ym){
   if(ym < XINWEN_START_YM) return;
@@ -589,6 +597,19 @@ function ensureXinwenInA(ym){
   const g = state.month.groups;
   if(!g.shiftA.includes(xw.id) && !g.shiftB.includes(xw.id)) g.shiftA.push(xw.id);
   state.month.xinwenAddedToA = true;
+}
+// 12月把欣汶排進她所屬班別的值週順序最後面(只自動加一次;之後管理員手動移除不會再加回)
+function ensureXinwenInDuty(ym){
+  if(ym !== XINWEN_DUTY_YM) return;
+  const xw = state.staff.find(s=>s.name===NEW_STAFF_XINWEN);
+  if(!xw) return;
+  const r = state.month.rosters;
+  const team = teamOfStaff(xw.id);
+  if(!team) return;
+  const key = team==='A' ? 'dutyA' : 'dutyB';
+  if(r[key].length===0) return;
+  if(!r.dutyA.includes(xw.id) && !r.dutyB.includes(xw.id)) r[key].push(xw.id);
+  state.month.xinwenAddedToDuty = true;
 }
 async function saveMonth(){ knownNonEmptyMonths.add(state.ym); return await safeSet('month:'+state.ym, JSON.stringify(state.month), true); }
 async function loadTempLeaves(ym){ const v = await safeGet('templeaves:'+ym, true); state.tempLeaves = v ? JSON.parse(v) : []; }
@@ -603,6 +624,22 @@ function leaveInfoFor(staffId, date){
   const t = state.tempLeaves.find(tl=>tl.staffId===staffId && tl.date===date && tl.status!=='covered');
   if(t) return {onLeave:true, label:(t.type||'臨')+(t.period||'全'), source:'temp', rec:t};
   return {onLeave:false};
+}
+// 這天的請假是否讓此人不能排輪值。新規則:只請半天仍可輪值;上午+下午都請才算整天
+function leaveBlocksRotation(staffId, date){
+  if(date < NEW_RULES_START_DATE) return leaveInfoFor(staffId, date).onLeave;
+  const periods = [
+    ...((state.month.leaves && state.month.leaves[staffId]) || []).filter(l=>l.date===date),
+    ...state.tempLeaves.filter(t=>t.staffId===staffId && t.date===date && t.status!=='covered')
+  ].map(l=>l.period || '全');
+  return periods.includes('全') || (periods.includes('上') && periods.includes('下'));
+}
+// 值週/跟車是否要避開此人(全天請假,或當天調班)
+function swapBlocksDuty(staffId, date){
+  return date >= NEW_RULES_START_DATE && !!swapFor(staffId, date);
+}
+function dutyBlocked(staffId, date){
+  return leaveBlocksRotation(staffId, date) || swapBlocksDuty(staffId, date);
 }
 function leavesOnDate(date){
   const out = [];
@@ -655,7 +692,7 @@ function selectFromRoster(rosterArr, baseIdx, avoidIds, date){
   for(let attempt=0; attempt<rosterArr.length; attempt++){
     const candidate = rosterArr[(baseIdx+attempt) % rosterArr.length];
     if(avoid.includes(candidate)) continue;
-    if(leaveInfoFor(candidate, date).onLeave) continue;
+    if(leaveBlocksRotation(candidate, date)) continue;
     return candidate;
   }
   // 名單裡沒有人同時符合「沒請假」且「沒被排去做同一時段的其他工作」,留空,畫面會標紅提示人力不足
@@ -665,6 +702,14 @@ const LUNCH_GROUPS = { A:['lunch1F_A','lunch2F_A','lunch3F_A'], B:['lunch1F_B','
 const ROSTER_FREQ = {};
 ROTATION_ROWS.forEach(r=>{ if(!(r.roster in ROSTER_FREQ)) ROSTER_FREQ[r.roster] = r.freq; });
 function rosterOffset(rosterKey){ return state.rotationOffsets[rosterKey] || 0; }
+// 取得某一天實際使用的輪值名單:起算日之前的值週名單不含新加入的欣汶,舊日期的排法才不會跟著改變
+function rosterFor(rosterKey, date){
+  const arr = state.month.rosters[rosterKey] || [];
+  const isDuty = rosterKey==='dutyA' || rosterKey==='dutyB';
+  if(!isDuty || date.slice(0,7)!==XINWEN_DUTY_YM || date >= NEW_RULES_START_DATE) return arr;
+  const xw = state.staff.find(s=>s.name===NEW_STAFF_XINWEN);
+  return xw ? arr.filter(id=>id!==xw.id) : arr;
+}
 function computeRotation(row, date){
   if(row.freq==='week'){
     const idx = globalWeekIndex(date) + rosterOffset(row.roster);
@@ -706,7 +751,8 @@ function computeRotation(row, date){
   }
   return '';
 }
-// 每日輪值(值週/跟車)整月排定,並記錄「因請假而代班」的公平記帳(僅限當月內,代班者之後會被跳過一次把班還回去)
+// 每日輪值(值週/跟車)整月排定。起算日起按天數平均分配;
+// 起算日之前沿用「因請假而代班」的公平記帳(僅限當月內,代班者之後會被跳過一次把班還回去)
 const DAY_ORDER = ['dutyA','dutyB', ...ESCORT_ORDER];
 function buildDayRotationSchedule(){
   const dates = weekdayDates(state.ym);
@@ -717,13 +763,16 @@ function buildDayRotationSchedule(){
   const schedule = {};
   DAY_ORDER.forEach(k=> schedule[k] = {});
 
-  dates.forEach(d=>{
+  // 起算日起平均分配用:本月累計天數(值週、跟車分開算)與上次輪到的日序
+  const dutyCount = {}, escortCount = {}, lastDuty = {}, lastEscort = {};
+
+  dates.forEach((d, dayNo)=>{
     const dayAssign = {};
     DAY_ORDER.forEach(rowKey=>{
       const row = ROTATION_ROWS.find(r=>r.key===rowKey);
       if(!row) return;
       if(hasOverride(rowKey, d.date)){ dayAssign[rowKey] = state.month.assign[rotKey(rowKey,d.date)]; return; }
-      const rosterArr = state.month.rosters[row.roster] || [];
+      const rosterArr = rosterFor(row.roster, d.date);
       const n = rosterArr.length;
       if(n===0){ dayAssign[rowKey] = ''; return; }
       const rawIdx = globalWeekdayIndex(d.date) + rosterOffset(row.roster);
@@ -733,6 +782,24 @@ function buildDayRotationSchedule(){
       if(ESCORT_ORDER.includes(rowKey)){
         const myPos = ESCORT_ORDER.indexOf(rowKey);
         for(let i=0;i<myPos;i++){ const v = dayAssign[ESCORT_ORDER[i]]; if(v) avoidIds.push(v); }
+      }
+
+      // 起算日起:在可排的人之中,挑本月這類輪值天數最少的人;
+      // 同天數時依序比:值週+跟車合計較少 → 較久沒輪到 → 原本的名單順序
+      if(d.date >= NEW_RULES_START_DATE){
+        const isEscort = ESCORT_ORDER.includes(rowKey);
+        const count = isEscort ? escortCount : dutyCount;
+        const last = isEscort ? lastEscort : lastDuty;
+        let best = null;
+        for(let pos=0; pos<n; pos++){
+          const id = rosterArr[(naturalIdx+pos) % n];
+          if(avoidIds.includes(id) || dutyBlocked(id, d.date)) continue;
+          const score = [count[id]||0, (dutyCount[id]||0)+(escortCount[id]||0), last[id]===undefined ? -1 : last[id], pos];
+          const diff = best ? score.findIndex((v,i)=>v!==best.score[i]) : -1;
+          if(!best || (diff>=0 && score[diff]<best.score[diff])) best = {id, score};
+        }
+        dayAssign[rowKey] = best ? best.id : '';
+        return;
       }
 
       let selected = '';
@@ -758,7 +825,15 @@ function buildDayRotationSchedule(){
       }
       dayAssign[rowKey] = selected;
     });
-    DAY_ORDER.forEach(rowKey=>{ schedule[rowKey][d.date] = dayAssign[rowKey]; });
+    DAY_ORDER.forEach(rowKey=>{
+      const id = dayAssign[rowKey];
+      schedule[rowKey][d.date] = id;
+      if(!id) return;
+      const isEscort = ESCORT_ORDER.includes(rowKey);
+      const count = isEscort ? escortCount : dutyCount;
+      count[id] = (count[id]||0)+1;
+      (isEscort ? lastEscort : lastDuty)[id] = dayNo;
+    });
   });
   return schedule;
 }
@@ -996,10 +1071,18 @@ function rotationTableHTML(dates, editable, rows){
       const notNeeded = val===null;
       const shortHere = val==='' && rosterConfigured;
       const info = val ? leaveInfoFor(val, d.date) : {onLeave:false};
-      const cls = info.onLeave || shortHere ? 'on-leave' : '';
+      const isDay = row.freq==='day';
+      const leaveBlock = val ? leaveBlocksRotation(val, d.date) : false;
+      const swapBlock = val && isDay ? swapBlocksDuty(val, d.date) : false;
+      const needsFix = leaveBlock || swapBlock;
+      // 半天假仍可輪值,只加註提醒哪個時段請假
+      const halfNote = info.onLeave && !leaveBlock ? (info.label.endsWith('上') ? '上午假' : '下午假') : '';
+      const cls = needsFix || shortHere ? 'on-leave' : '';
       if(editable){
         return `<td class="${cls}">
           <select class="cellsel" data-rot="${row.key}|${d.date}">${staffOptsAll(val)}</select>${val?teamBadge(val):''}
+          ${halfNote?`<div><span class="tiny">${halfNote}</span></div>`:''}
+          ${swapBlock?`<div><span class="tiny" style="color:var(--danger-strong);">⚠當天調班</span></div>`:''}
           ${notNeeded?`<div><span class="tiny">— 不需支援 —</span></div>`:''}
           ${shortHere?`<div><span class="tiny" style="color:var(--danger-strong);">⚠人力不足</span></div>`:''}
           ${hasOverride(row.key,d.date)?`<div><span class="tiny" style="cursor:pointer;color:var(--primary-dark);" data-clear-rot="${row.key}|${d.date}">↺ 還原自動</span></div>`:''}
@@ -1007,7 +1090,7 @@ function rotationTableHTML(dates, editable, rows){
       }
       if(notNeeded) return `<td class="readonly-cell"><span class="tiny">不需支援</span></td>`;
       if(shortHere) return `<td class="readonly-cell ${cls}"><span class="wd">⚠人力不足</span></td>`;
-      return `<td class="readonly-cell ${cls}">${val?staffName(val)+teamBadge(val):''}${info.onLeave?`<br><span class="wd">⚠需調整</span>`:''}</td>`;
+      return `<td class="readonly-cell ${cls}">${val?staffName(val)+teamBadge(val):''}${needsFix?`<br><span class="wd">⚠需調整</span>`:(halfNote?`<br><span class="wd">${halfNote}</span>`:'')}</td>`;
     }).join('')}</tr>`;
   });
   html += `</tbody></table></div>`;
@@ -1042,7 +1125,7 @@ function renderOverview(){
 
   html += `<div class="card">
     <h2>班表總覽 — ${ymLabel(state.ym)}</h2>
-    <div class="desc">值週／跟車依名單順序每日自動輪替(值週不會跟同班跟車撞名,4條跟車彼此當天也不會是同一人)。中午支援:看樓層裡「對方班別」的在場人數,少於2人時,這邊班別就要派1位非教室同仁支援(例如樓層B班只有1人,A班不管有幾人在,A班支援線都要派人)。煮飯每週輪替一次。紅色底色代表該日已請假,可能需要調整。</div>
+    <div class="desc">值週／跟車每日自動排定,2026/12/3 起以本月天數平均為原則(值週不會跟同班跟車撞名,4條跟車彼此當天也不會是同一人)。中午支援:看樓層裡「對方班別」的在場人數,少於2人時,這邊班別就要派1位非教室同仁支援(例如樓層B班只有1人,A班不管有幾人在,A班支援線都要派人)。煮飯每週輪替一次。2026/12/3 起:只請半天(上午或下午)仍可排輪值;當天有調班的同仁不排值週與跟車。紅色底色代表該日全天請假或值週/跟車遇到調班,需要調整。</div>
     <div class="row" style="margin-bottom:14px;">${lockPill}${suggest}</div>
     <div class="table-scroll"><table class="grid"><thead><tr>
       <th class="rowlabel">項目</th>
@@ -1322,7 +1405,7 @@ function renderAdmin(){
   </div>`;
 
   html += `<div class="card"><h2>輪值順序名單</h2>
-    <div class="desc">值週／跟車每日往下輪一位(值週不會跟同班跟車撞名,9305/5012共4條跟車線彼此當天也不會是同一人);中午支援人力池每天輪流分配到1F/2F/3F(A、B班各自輪自己的池子);煮飯每週往下輪一位。</div>
+    <div class="desc">值週／跟車按本月天數平均分配,名單順序用於天數相同時(值週不會跟同班跟車撞名,9305/5012共4條跟車線彼此當天也不會是同一人);中午支援人力池每天輪流分配到1F/2F/3F(A、B班各自輪自己的池子);煮飯每週往下輪一位。</div>
     <div class="grid2">
       ${chipRosterHTML('dutyA','值週(A班)順序')}
       ${chipRosterHTML('dutyB','值週(B班)順序')}
@@ -1567,6 +1650,7 @@ function bindAdmin(){
     state.month.rosters = JSON.parse(JSON.stringify(prev.rosters || emptyRosters()));
     state.month.sharedRows = (prev.sharedRows || DEFAULT_SHARED_ROWS).slice();
     ensureXinwenInA(state.ym);
+    ensureXinwenInDuty(state.ym);
     await saveMonth();
     toast('已複製上個月的固定分組與輪值名單');
     render();
