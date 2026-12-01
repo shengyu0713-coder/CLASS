@@ -123,6 +123,25 @@
   .toast.show{opacity:1;transform:translate(-50%,-6px);}
   .grouplist{min-height:32px;}
   .print-title{display:none;}
+  /* 列印專用:整月班表合併成一張表(螢幕上不顯示) */
+  .print-sheet{display:none;width:1500px;color:#000;}
+  .print-sheet.measuring{display:block;position:absolute;left:-99999px;top:0;}
+  .print-sheet h1{font-size:24px;margin:0 0 6px;}
+  .print-sheet .pnote{font-size:14px;margin:0 0 6px;}
+  .print-sheet table{border-collapse:collapse;table-layout:fixed;width:100%;}
+  .print-sheet th, .print-sheet td{border:1px solid #777;padding:4px 2px;text-align:center;vertical-align:middle;font-size:15px;line-height:1.3;overflow-wrap:anywhere;}
+  .print-sheet thead th, .print-sheet .plabel{background:#eee;font-weight:700;}
+  .print-sheet .plabel{width:104px;}
+  .print-sheet .small{font-size:12px;}
+  .print-sheet .sec td{border-top:3px solid #333;}
+  .print-sheet .bad{background:#fdd;}
+  .print-sheet, .print-sheet *{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  body:not(.print-compact) .print-sheet th, body:not(.print-compact) .print-sheet td{font-size:15px;padding:6px 1px;}
+  body:not(.print-compact) .print-sheet .small{font-size:13px;}
+  body.print-compact .print-sheet h1{font-size:30px;}
+  body.print-compact .print-sheet .pnote{font-size:18px;}
+  body.print-compact .print-sheet th, body.print-compact .print-sheet td{font-size:19px;padding:17px 1px;}
+  body.print-compact .print-sheet .small{font-size:14px;}
   @media print{
     body{background:#fff;}
     .app{max-width:100%;padding:0;}
@@ -140,18 +159,16 @@
     td.on-leave{background:#fdd!important;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
     td.deadline{background:#fde9c8!important;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
     .badge{border:1px solid #999;}
-    @page{size:A3 landscape;margin:14mm 12mm;}
-    body.print-compact .extra-detail{display:none!important;}
-    body.print-compact .print-title{font-size:26px;margin-bottom:14px;}
-    body.print-compact table.grid{font-size:15px;}
-    body.print-compact table.grid th, body.print-compact table.grid td{padding:5px 6px;}
-    body.print-compact table.grid td.rowlabel, body.print-compact table.grid th.rowlabel{font-size:14px;width:105px;}
-    body.print-compact .card h2{font-size:18px;}
-    body.print-compact .badge{font-size:12px;padding:1px 8px;}
+    @page{size:A3 landscape;margin:8mm;}
+    body.has-sheet{margin:0;}
+    body.has-sheet .app{margin:0;}
+    body.has-sheet .top, body.has-sheet #tabContent{display:none!important;}
+    body.has-sheet .print-sheet{display:block;}
   }
 </style>
 </head>
 <body>
+<div id="printSheet" class="print-sheet"></div>
 <div class="app" id="app">載入中…</div>
 <div class="toast" id="toast"></div>
 
@@ -1020,6 +1037,7 @@ function render(){
   document.getElementById('tabContent').innerHTML = renderTabContent();
   bindGlobalEvents();
   bindTabEvents();
+  preparePrintSheet();
 }
 function renderTop(){
   return `<div class="top">
@@ -1047,6 +1065,62 @@ function renderTabContent(){
   if(state.activeTab==='temp') return renderTemp();
   return '';
 }
+
+/* ============ 列印專用單頁班表 ============ */
+const PRINT_PAGE_HEIGHT = 1040; // A3 橫向扣掉邊界後可用高度(px),超過就整張等比例縮小
+function escapeHTML(v){ return String(v).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function swapsOnDate(date){
+  return (state.month.shiftSwaps||[]).filter(s=>s.date===date).map(s=>{
+    const to = teamOfStaff(s.staffId)==='A' ? 'B' : 'A';
+    return staffName(s.staffId)+'→'+to;
+  });
+}
+function printSheetHTML(full){
+  const dates = weekdayDates(state.ym);
+  const short = understaffedList(state.ym);
+  const shortDates = new Set(short.map(x=>x.date));
+  const line = (label, cell, cls)=> `<tr class="${cls||''}"><td class="plabel">${label}</td>${dates.map(cell).join('')}</tr>`;
+  let body = line('請假人員', d=>`<td class="small">${leavesOnDate(d.date).map(t=>t.replace(/[()]/g,'')).join('<br>')}</td>`);
+  body += line('調班支援', d=>`<td class="small">${swapsOnDate(d.date).join('<br>')}</td>`);
+  let lastTeam;
+  rowsForMonth(ROTATION_ROWS, state.ym).forEach(row=>{
+    const newSection = row.team!==lastTeam; lastTeam = row.team;
+    const label = row.key==='cooking' ? '煮飯' : row.label.replace('(','<br><span class="small">(').replace(/\)$/,')</span>');
+    body += line(label, d=>{
+      const val = effectiveRotation(row, d.date);
+      if(val===null) return '<td class="small">—</td>';
+      if(!val) return `<td class="bad small">${(state.month.rosters[row.roster]||[]).length?'人力<br>不足':''}</td>`;
+      const bad = leaveBlocksRotation(val, d.date) || (row.freq==='day' && swapBlocksDuty(val, d.date));
+      const info = leaveInfoFor(val, d.date);
+      const note = bad ? '需調整' : (info.onLeave ? (info.label.endsWith('上')?'上午假':'下午假') : '');
+      return `<td class="${bad?'bad':''}">${staffName(val)}${note?`<br><span class="small">${note}</span>`:''}</td>`;
+    }, newSection?'sec':'');
+  });
+  if(full){
+    state.month.sharedRows.forEach((r,i)=>{
+      body += line(escapeHTML(r), d=>`<td class="small">${escapeHTML(state.month.sharedCell[r+'|'+d.date]||'')}</td>`, i===0?'sec':'');
+    });
+  }
+  const groups = full ? `<div class="pnote">${GROUP_DEFS.map(g=>`<b>${g.label}</b>:${(state.month.groups[g.key]||[]).map(staffName).join('、')}`).join(' | ')}</div>` : '';
+  const warn = short.length ? `<div class="pnote">⚠ 人力不足(低於 ${state.minStaff} 人):${short.map(x=>`${Number(x.date.slice(5,7))}/${x.day} ${x.team}班 ${x.count}人`).join('、')}</div>` : '';
+  return `<h1>${ymLabel(state.ym)} 班表</h1>${warn}${groups}
+    <table><thead><tr><th class="plabel">日期</th>${dates.map(d=>`<th>${shortDates.has(d.date)?'⚠':''}${d.day}<br>${d.wd}</th>`).join('')}</tr></thead>
+    <tbody>${body}</tbody></table>`;
+}
+function preparePrintSheet(){
+  const el = document.getElementById('printSheet');
+  const active = state.ready && state.activeTab==='overview' && state.staff.length>0;
+  document.body.classList.toggle('has-sheet', !!active);
+  el.innerHTML = '';
+  el.style.zoom = '';
+  if(!active) return;
+  el.innerHTML = printSheetHTML(!document.body.classList.contains('print-compact'));
+  el.classList.add('measuring');
+  const h = el.offsetHeight;
+  el.classList.remove('measuring');
+  if(h > PRINT_PAGE_HEIGHT) el.style.zoom = (PRINT_PAGE_HEIGHT/h).toFixed(3);
+}
+window.addEventListener('beforeprint', preparePrintSheet);
 
 /* ============ Tab: 總覽 ============ */
 function groupSummaryCard(){
@@ -1110,10 +1184,10 @@ function renderOverview(){
 
   let html = `<div class="print-title">${ymLabel(state.ym)} 班表</div>`;
   html += `<div class="card no-print">
-    <div class="desc">列印會使用瀏覽器的列印功能,建議紙張選「A3」、方向選「橫向」。「精簡大字版」只印值週/跟車/中午支援/煮飯這些每天要看的輪值,拿掉分組說明跟支援細節,字體會加大、比較容易印成一頁看清楚;「完整版」則會印出所有資訊,但字會比較小。</div>
+    <div class="desc">紙張選「A3」、方向選「橫向」,整個月印成一頁。「精簡大字版」印請假、調班、值週、跟車、煮飯;「完整版」另外加上固定分組與支援事項,字會小一些。</div>
     <div class="row" style="margin-top:8px;">
-      <button class="btn small" id="printCompactBtn">🖨️ 列印班表(精簡大字版,適合一頁)</button>
-      <button class="btn small ghost" id="printFullBtn">🖨️ 列印完整資料</button>
+      <button class="btn small" id="printCompactBtn">🖨️ 列印班表(精簡大字版)</button>
+      <button class="btn small ghost" id="printFullBtn">🖨️ 列印完整版</button>
     </div>
   </div>`;
   html += shortageWarningHTML();
@@ -1135,35 +1209,19 @@ function renderOverview(){
       const ls = leavesOnDate(d.date);
       return `<td class="leave-cell">${ls.length? ls.join('、') : '<span class="tiny">—</span>'}</td>`;
     }).join('')}</tr>
+    <tr><td class="rowlabel">🔁 調班支援</td>${dates.map(d=>{
+      const sw = swapsOnDate(d.date);
+      return `<td class="readonly-cell">${sw.length? sw.join('<br>') : '<span class="tiny">—</span>'}</td>`;
+    }).join('')}</tr>
     </tbody></table></div>
   </div>`;
 
-  const monthSwaps = (state.month.shiftSwaps||[]).slice().sort((a,b)=>a.date.localeCompare(b.date));
-  if(monthSwaps.length){
-    html += `<div class="card" style="border-color:var(--accent);">
-      <h2 style="color:#8A5A1E;">🔁 本月調班紀錄(手動登記)</h2>
-      <div class="desc">同仁當天調至對方班別支援的紀錄,僅列出有調班的日期,方便對照實際出勤與會計對帳。</div>
-      ${monthSwaps.map(s=>{
-        const origTeam = teamOfStaff(s.staffId);
-        const toTeam = origTeam==='A' ? 'B' : 'A';
-        return `<div class="list-item">
-          <div><span class="name">${s.date}</span></div>
-          <div class="meta" style="font-weight:700;color:#8A5A1E;">${staffName(s.staffId)} 原${origTeam}班 → 當天調至${toTeam}班支援</div>
-        </div>`;
-      }).join('')}
-    </div>`;
-  }
-
-  const autoSwaps = autoFloorSwapList(state.ym);
+  const autoSwaps = autoFloorSwapList(state.ym).filter(s=>!swapFor(s.staffId, s.date));
   if(autoSwaps.length){
     html += `<div class="card" style="border-color:var(--primary);">
-      <h2 style="color:var(--primary-dark);">🤖 系統自動判斷應調班(僅供參考)</h2>
-      <div class="desc">當樓層某班別在場人數變成0、另一班別還有2人以上在班時,系統會自動判斷建議調1位同仁支援對方班別,方便會計登記。<b>這只是建議,列在這裡時還不會影響中午支援判斷;按下「套用為正式登記」之後,才會正式生效並連動影響中午支援的計算。</b></div>
-      ${autoSwaps.map(s=>`<div class="list-item">
-        <div><span class="name">${s.date} — ${s.floorLabel}</span></div>
-        <div class="meta" style="font-weight:700;color:var(--primary-dark);">建議:${staffName(s.staffId)} 原${s.fromTeam}班 → 調至${s.toTeam}班支援</div>
-        <button class="btn small ghost" data-apply-auto-swap="${s.date}|${s.staffId}">套用為正式登記</button>
-      </div>`).join('')}
+      <h2 style="color:var(--primary-dark);">🤖 建議調班(尚未登記)</h2>
+      <div class="desc">樓層某班別沒有人在班時的建議。按下按鈕才會登記為正式調班。</div>
+      <div class="row">${autoSwaps.map(s=>`<button class="btn small ghost" data-apply-auto-swap="${s.date}|${s.staffId}">${Number(s.date.slice(5,7))}/${s.day} ${s.floorLabel} ${staffName(s.staffId)}→${s.toTeam}班 ＋登記</button>`).join('')}</div>
     </div>`;
   }
 
@@ -1533,11 +1591,13 @@ function bindOverview(){
   const printCompactBtn = document.getElementById('printCompactBtn');
   if(printCompactBtn) printCompactBtn.onclick = ()=>{
     document.body.classList.add('print-compact');
+    preparePrintSheet();
     window.print();
   };
   const printFullBtn = document.getElementById('printFullBtn');
   if(printFullBtn) printFullBtn.onclick = ()=>{
     document.body.classList.remove('print-compact');
+    preparePrintSheet();
     window.print();
   };
   document.querySelectorAll('[data-apply-auto-swap]').forEach(el=>{
